@@ -1,0 +1,78 @@
+# Starts a Coder Agents chat when an issue is assigned to an agent user.
+#
+# DemoBuilder commits this file to every seeded Gitea repository and sets the
+# organization Actions variables and secret it reads (see gitea-actions.yaml
+# next to the source copy in coder/demo-deployment-templates). The job runs on
+# the demo host's Gitea Runner, on the compose network, so it reaches Coder and
+# Gitea by service name.
+#
+# The chat is created for the assignee (owner_id), so it runs with their Coder
+# account and their linked Gitea external auth. CODER_TOKEN belongs to an owner,
+# which creating a chat for another user requires.
+name: Coder agent on assign
+
+on:
+  issues:
+    types: [assigned]
+
+jobs:
+  start-chat:
+    runs-on: coder-agent
+    defaults:
+      run:
+        shell: sh
+    steps:
+      - name: Start a Coder Agents chat for each agent assignee
+        env:
+          CODER_URL: ${{ vars.CODER_URL }}
+          CODER_PUBLIC_URL: ${{ vars.CODER_PUBLIC_URL }}
+          CODER_ORG_ID: ${{ vars.CODER_ORG_ID }}
+          AGENT_USERS: ${{ vars.CODER_AGENT_USERS }}
+          FORGE_API: ${{ vars.CODER_GITEA_API_URL }}
+          CODER_TOKEN: ${{ secrets.CODER_TOKEN }}
+          FORGE_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          apk add --no-cache curl jq >/dev/null
+          # Issue fields come from the event file, never from expression
+          # interpolation in this script, so issue text cannot inject shell.
+          event="$GITHUB_EVENT_PATH"
+          repo=$(jq -r .repository.full_name "$event")
+          number=$(jq -r .issue.number "$event")
+          issue_url=$(jq -r .issue.html_url "$event")
+          clone_url=$(jq -r .repository.clone_url "$event")
+          title=$(jq -r .issue.title "$event")
+          comments="$FORGE_API/repos/$repo/issues/$number/comments"
+          # Gitea's assigned event lists every assignee but not which one was
+          # just added, so each agent assignee gets one chat, marked by a
+          # hidden comment that later assignments skip.
+          for user in $(jq -r '.issue.assignees[]?.login' "$event"); do
+            case " $AGENT_USERS " in *" $user "*) ;; *) continue ;; esac
+            marker="<!-- coder-agent:$user -->"
+            if curl -fsS -H "Authorization: token $FORGE_TOKEN" "$comments?limit=50" |
+              jq -e --arg m "$marker" 'any(.[]; .body | contains($m))' >/dev/null; then
+              echo "$user already has a chat for $repo#$number"
+              continue
+            fi
+            owner_id=$(curl -sS --fail-with-body -H "Coder-Session-Token: $CODER_TOKEN" \
+              "$CODER_URL/api/v2/users/$user" | jq -r .id)
+            if [ -z "$owner_id" ] || [ "$owner_id" = null ]; then
+              echo "no Coder user named $user" >&2
+              exit 1
+            fi
+            prompt="You were assigned Gitea issue $repo#$number: $title
+          $issue_url
+
+          Read the issue, clone $clone_url, implement the change on a branch named agent/issue-$number, push it, and open a pull request in Gitea that references #$number. Git over HTTPS to Gitea authenticates as you. For Gitea API calls, use the token from \`coder external-auth access-token gitea\`."
+            chat_id=$(jq -n --arg org "$CODER_ORG_ID" --arg owner "$owner_id" --arg prompt "$prompt" \
+              --arg issue "$repo#$number" \
+              '{organization_id: $org, owner_id: $owner, content: [{type: "text", text: $prompt}],
+                labels: {source: "gitea", "gitea/issue": $issue}}' |
+              curl -sS --fail-with-body -X POST -H "Coder-Session-Token: $CODER_TOKEN" \
+                -H 'Content-Type: application/json' --data @- "$CODER_URL/api/v2/chats" | jq -r .id)
+            echo "started chat $chat_id for $user on $repo#$number"
+            jq -n --arg body "$marker
+          Coder agent started for @$user: $CODER_PUBLIC_URL/agents/$chat_id" '{body: $body}' |
+              curl -sS --fail-with-body -X POST -H "Authorization: token $FORGE_TOKEN" \
+                -H 'Content-Type: application/json' --data @- "$comments" >/dev/null
+          done

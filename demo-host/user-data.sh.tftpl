@@ -38,6 +38,8 @@ fi
 set -x
 
 cat > /opt/coder/docker-compose.yml <<COMPOSE
+# Named explicitly: the runner attaches job containers to coder_default.
+name: coder
 services:
   database:
     image: postgres:16
@@ -75,7 +77,13 @@ services:
       GITEA__database__DB_TYPE: "sqlite3"
       GITEA__security__INSTALL_LOCK: "true"
       GITEA__service__DISABLE_REGISTRATION: "true"
-      GITEA__actions__ENABLED: "false"
+      # Actions run on gitea-runner below. DemoBuilder commits the workflows
+      # and their settings from seed/gitea-actions.yaml.
+      GITEA__actions__ENABLED: "true"
+      # Only .gitea/workflows runs, which holds just the seeded workflows. The
+      # imported repositories' own .github/workflows stay inert: no runner
+      # serves their labels, and importing them does not authorize their CI.
+      GITEA__actions__WORKFLOW_DIRS: ".gitea/workflows"
       # Repository and issue import from GitHub, including its API and asset hosts.
       GITEA__migrations__ALLOWED_DOMAINS: "github.com,*.github.com,*.githubusercontent.com"
       GITEA__cron_0x2E_update_checker__ENABLED: "false"
@@ -84,6 +92,25 @@ services:
       - gitea_config:/etc/gitea
     ports:
       - "3000:3000"
+
+  # Gitea Actions runner. Jobs run in sibling containers on this network
+  # (runner-config.yaml), so they reach coder:7080 and gitea:3000. The
+  # socket lets the runner start them; jobs never get it (docker_host -).
+  gitea-runner:
+    image: docker.io/gitea/runner:6.2.0
+    restart: always
+    depends_on:
+      - gitea
+    env_file:
+      - /opt/coder/runner.env
+    environment:
+      CONFIG_FILE: /config.yaml
+      GITEA_INSTANCE_URL: http://gitea:3000
+      GITEA_RUNNER_NAME: demo-host
+    volumes:
+      - /opt/coder/runner-config.yaml:/config.yaml:ro
+      - gitea_runner_data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
 
   coder:
     image: ghcr.io/coder/coder:${coder_version}
@@ -155,6 +182,7 @@ volumes:
   coder_pg: {}
   gitea_data: {}
   gitea_config: {}
+  gitea_runner_data: {}
 COMPOSE
 chmod 600 /opt/coder/docker-compose.yml
 
@@ -177,6 +205,23 @@ CODER_EXTERNAL_AUTH_0_API_BASE_URL=http://gitea:3000/api/v1
 CODER_EXTERNAL_AUTH_0_REGEX='${gitea_regex}'
 CODER_EXTERNAL_AUTH_0_SCOPES='read:user read:organization write:repository write:issue'
 ENV
+
+# The runner's registration token is appended once Gitea can issue one; like
+# coder.env, the file must exist before the first compose up. The label is
+# what seed/gitea-actions.yaml workflows target with runs-on.
+install -m 600 /dev/null /opt/coder/runner.env
+cat > /opt/coder/runner-config.yaml <<'RUNNER'
+runner:
+  capacity: 2
+  timeout: 30m
+  labels:
+    - "coder-agent:docker://alpine:3.22"
+container:
+  network: coder_default
+  privileged: false
+  valid_volumes: []
+  docker_host: "-"
+RUNNER
 
 # Gitea first: Coder starts only once its external auth credentials exist.
 docker compose -f /opt/coder/docker-compose.yml up -d database gitea
@@ -217,6 +262,22 @@ printf '%s\n' "CODER_EXTERNAL_AUTH_0_CLIENT_ID='$OAUTH_ID'" \
 unset GITEA_ADMIN_PW GITEA_AUTH OAUTH_APP OAUTH_SECRET
 set -x
 echo "GITEA_READY"
+
+# Register the Actions runner. A failure here leaves Gitea and Coder up, and
+# the DemoBuilder seed reports the missing runner.
+set +x
+RUNNER_TOKEN=$(docker compose -f /opt/coder/docker-compose.yml exec -T -u git gitea \
+  gitea actions generate-runner-token 2>/dev/null | tr -d '\r\n' || true)
+if [ -n "$RUNNER_TOKEN" ]; then
+  printf 'GITEA_RUNNER_REGISTRATION_TOKEN=%s\n' "$RUNNER_TOKEN" >> /opt/coder/runner.env
+  unset RUNNER_TOKEN
+  set -x
+  docker compose -f /opt/coder/docker-compose.yml up -d gitea-runner || echo "RUNNER_FAILED: gitea-runner did not start"
+  docker pull -q alpine:3.22 >/dev/null || true
+else
+  set -x
+  echo "RUNNER_FAILED: Gitea issued no runner registration token"
+fi
 
 docker compose -f /opt/coder/docker-compose.yml up -d coder
 

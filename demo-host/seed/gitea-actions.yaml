@@ -1,0 +1,30 @@
+# Gitea Actions wiring that DemoBuilder applies after it seeds Gitea: an
+# issue assigned to an agent persona starts a Coder Agents chat for them.
+#
+# The demo host runs a Gitea Runner (user-data.sh.tftpl) whose job containers
+# join the compose network, so the URLs here are compose service names. For
+# each imported repository DemoBuilder enables Actions and commits every
+# workflow below to the default branch. On the Gitea organization it sets the
+# CODER_TOKEN secret (an owner token, which creating a chat for another user
+# requires) and the variables CODER_URL, CODER_PUBLIC_URL, CODER_ORG_ID,
+# CODER_AGENT_USERS and CODER_GITEA_API_URL. A template version without this
+# file has no runner, and DemoBuilder skips the step.
+version: 1
+
+# The label the host registers its runner with and the workflows target.
+runner_label: coder-agent
+
+# Coder and the Gitea API as a job container reaches them.
+coder_url: http://coder:7080
+gitea_api_url: http://gitea:3000/api/v1
+
+# Personas whose assignment starts a chat. The seed turns them into the
+# usernames in CODER_AGENT_USERS; Gitea and Coder usernames match.
+agent_personas:
+  - dev
+
+# path is where the file lands in each repository; source is relative to
+# this directory.
+workflows:
+  - path: .gitea/workflows/coder-agent-on-assign.yaml
+    source: gitea-actions/coder-agent-on-assign.yaml
