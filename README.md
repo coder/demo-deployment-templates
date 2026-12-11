@@ -6,7 +6,7 @@ Coder deployment templates that [DemoBuilder](https://github.com/coder/demobuild
 |---|---|
 | [`demo-host`](demo-host/) | one EC2 demo host running Coder and Gitea, with its target groups and listener rules on the shared load balancer |
 
-Each template's `seed/` directory is what DemoBuilder configures inside a demo built from it, read at the same commit. [`demo-host/seed/ai-gateway.yaml`](demo-host/seed/ai-gateway.yaml) sets the AI Gateway providers and the Coder Agents models.
+Each template's `seed/` directory is what DemoBuilder configures inside a demo built from it, read at the same commit. [`demo-host/seed/ai-gateway.yaml`](demo-host/seed/ai-gateway.yaml) sets the AI Gateway providers and the Coder Agents models, and [`demo-host/seed/gitea-actions.yaml`](demo-host/seed/gitea-actions.yaml) wires Gitea Actions to Coder Agents.
 
 ## Changing a template
 

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Check every template's seed/ai-gateway.yaml before DemoBuilder reads it.
+"""Check every template's seed files before DemoBuilder reads them.
 
     ./scripts/check-seed.py
 """
 
 import glob
+import os
+import re
 import sys
 
 import yaml
@@ -75,10 +77,73 @@ def check(path: str) -> list[str]:
     return errors
 
 
+# Gitea Actions seed (seed/gitea-actions.yaml). Mirrors DemoBuilder's
+# validation, so a bad file fails here rather than in a demo's seed.
+GITEA_ACTIONS_KEYS = {"version", "runner_label", "coder_url", "gitea_api_url", "agent_personas", "workflows"}
+PERSONAS = {"admin", "dev"}
+LABEL = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+WORKFLOW_PATH = re.compile(r"^\.gitea/workflows/[A-Za-z0-9_.-]+\.ya?ml$")
+SOURCE_PATH = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_./-]*\.ya?ml$")
+
+
+def check_gitea_actions(path: str) -> list[str]:
+    doc = yaml.safe_load(open(path, encoding="utf-8")) or {}
+    errors = [f"unknown key {k}" for k in sorted(set(doc) - GITEA_ACTIONS_KEYS)]
+    if doc.get("version") != 1:
+        errors.append("version must be 1")
+    label = doc.get("runner_label", "")
+    if not isinstance(label, str) or not LABEL.match(label):
+        errors.append("runner_label must be lowercase and hyphenated")
+    for key in ("coder_url", "gitea_api_url"):
+        if not str(doc.get(key, "")).startswith(("http://", "https://")):
+            errors.append(f"{key} must be an http(s) URL")
+    personas = doc.get("agent_personas") or []
+    if not personas:
+        errors.append("agent_personas must name at least one persona")
+    for persona in personas:
+        if persona not in PERSONAS:
+            errors.append(f"agent_personas: unknown persona {persona!r}, expected one of {sorted(PERSONAS)}")
+    seed_dir = os.path.dirname(path)
+    # The host registers the runner label in its user data; a workflow that
+    # targets any other label would queue forever.
+    user_data = os.path.join(os.path.dirname(seed_dir), "user-data.sh.tftpl")
+    if LABEL.match(str(label)) and f'"{label}:docker://' not in open(user_data, encoding="utf-8").read():
+        errors.append(f"runner_label {label} is not a label the host's user-data.sh.tftpl registers")
+    workflows = doc.get("workflows") or []
+    if not workflows:
+        errors.append("workflows must list at least one workflow")
+    for w in workflows:
+        target, source = str(w.get("path", "")), str(w.get("source", ""))
+        if set(w) - {"path", "source"}:
+            errors.append(f"workflow {target}: unknown keys {sorted(set(w) - {'path', 'source'})}")
+        if not WORKFLOW_PATH.match(target):
+            errors.append(f"workflow path {target!r} must be a .yaml file in .gitea/workflows/")
+        if not SOURCE_PATH.match(source) or ".." in source.split("/"):
+            errors.append(f"workflow {target}: source {source!r} must be a relative .yaml path inside seed/")
+            continue
+        source_path = os.path.join(seed_dir, source)
+        if not os.path.isfile(source_path):
+            errors.append(f"workflow {target}: source {source} does not exist")
+            continue
+        workflow = yaml.safe_load(open(source_path, encoding="utf-8")) or {}
+        # PyYAML reads the bare key `on` as the boolean True.
+        if "on" not in workflow and True not in workflow:
+            errors.append(f"workflow {source}: has no on: trigger")
+        jobs = workflow.get("jobs") or {}
+        if not jobs:
+            errors.append(f"workflow {source}: has no jobs")
+        for name, job in jobs.items():
+            if job.get("runs-on") != label:
+                errors.append(f"workflow {source}: job {name} must run on {label}, not {job.get('runs-on')!r}")
+    return errors
+
+
 def main() -> int:
     failed = False
-    for path in sorted(glob.glob("*/seed/ai-gateway.yaml")):
-        errors = check(path)
+    checks = [(path, check) for path in sorted(glob.glob("*/seed/ai-gateway.yaml"))]
+    checks += [(path, check_gitea_actions) for path in sorted(glob.glob("*/seed/gitea-actions.yaml"))]
+    for path, checker in checks:
+        errors = checker(path)
         for error in errors:
             print(f"{path}: {error}")
         failed |= bool(errors)
